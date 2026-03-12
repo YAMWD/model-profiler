@@ -1,0 +1,5 @@
+profile_results/
+__pycache__/
+*.pyc
+*.prof
+.DS_Store
