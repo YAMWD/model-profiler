@@ -9,7 +9,9 @@ Detailed instrumentation patterns for each supported framework. Use these as tem
 4. [ONNX Runtime Profiler](#onnx-runtime-profiler)
 5. [General Python (cProfile + tracemalloc)](#general-python)
 6. [System-Level (NVIDIA Nsight)](#system-level-nvidia-nsight)
-7. [Summary Report Generator](#summary-report-generator)
+7. [TensorBoard Export](#tensorboard-export)
+8. [Bottleneck Analyzer](#bottleneck-analyzer)
+9. [Summary Report Generator](#summary-report-generator)
 
 ---
 
@@ -22,9 +24,10 @@ import torch
 from torch.profiler import profile, ProfilerActivity, schedule
 
 def profile_pytorch_model(model, input_tensor, num_warmup=3, num_active=5, output_dir="profile_results"):
-    """Profile a PyTorch model's inference pass."""
+    """Profile a PyTorch model's inference pass with TensorBoard export."""
     from pathlib import Path
     Path(output_dir).mkdir(parents=True, exist_ok=True)
+    tb_log_dir = f"{output_dir}/tb_logs"
 
     device = next(model.parameters()).device
     activities = [ProfilerActivity.CPU]
@@ -40,9 +43,13 @@ def profile_pytorch_model(model, input_tensor, num_warmup=3, num_active=5, outpu
         if device.type == "cuda":
             torch.cuda.synchronize()
 
-    # Profiled runs
+    # Profiled runs with TensorBoard trace export via context manager
+    import time
+    timing = []
     with profile(
         activities=activities,
+        schedule=schedule(wait=0, warmup=0, active=num_active, repeat=1),
+        on_trace_ready=torch.profiler.tensorboard_trace_handler(tb_log_dir),
         record_shapes=True,
         profile_memory=True,
         with_stack=True,
@@ -50,17 +57,33 @@ def profile_pytorch_model(model, input_tensor, num_warmup=3, num_active=5, outpu
     ) as prof:
         with torch.no_grad():
             for _ in range(num_active):
+                t0 = time.perf_counter_ns()
                 _ = model(input_tensor)
                 if device.type == "cuda":
                     torch.cuda.synchronize()
+                timing.append((time.perf_counter_ns() - t0) / 1e6)
+                prof.step()
 
-    # Export trace
+    # Also export Chrome trace
     prof.export_chrome_trace(f"{output_dir}/trace.json")
 
-    # Generate summary
-    summary = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=20)
+    # Log scalar metrics to TensorBoard
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        import statistics
+        writer = SummaryWriter(tb_log_dir)
+        for i, t in enumerate(timing):
+            writer.add_scalar("profiler/latency_ms", t, i)
+            writer.add_scalar("profiler/throughput_batches_per_sec", 1000.0 / t, i)
+        writer.add_scalar("profiler/avg_latency_ms", statistics.mean(timing), 0)
+        for ev in sorted(prof.key_averages(), key=lambda e: -e.self_cpu_time_total)[:15]:
+            writer.add_scalar(f"profiler/ops_self_cpu_us/{ev.key}", ev.self_cpu_time_total, 0)
+        writer.close()
+    except ImportError:
+        pass
 
-    return prof, summary
+    summary = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=20)
+    return prof, summary, timing
 ```
 
 ### Training step profiling
@@ -344,6 +367,180 @@ nvtx.range_pop()
 ```
 
 Provide Nsight instructions as a supplement, not a replacement — the framework-level profiler is the primary tool because it gives op-level semantics.
+
+---
+
+## TensorBoard Export
+
+### PyTorch — using tensorboard_trace_handler in context manager
+
+The `on_trace_ready` callback in `torch.profiler.profile()` fires at the end of each profiling cycle. Use `tensorboard_trace_handler` to automatically write TensorBoard-compatible event files:
+
+```python
+import torch.profiler
+from torch.profiler import profile, ProfilerActivity, schedule
+
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+    schedule=schedule(wait=0, warmup=0, active=num_active, repeat=1),
+    on_trace_ready=torch.profiler.tensorboard_trace_handler(tb_log_dir),
+    record_shapes=True,
+    profile_memory=True,
+    with_stack=True,
+    with_flops=True,
+) as prof:
+    for step in range(num_active):
+        model(input_tensor)
+        prof.step()  # Required: signals end of each profiling step
+
+# View: tensorboard --logdir=<tb_log_dir>
+# Opens PYTORCH_PROFILER tab with op timeline, GPU kernels, memory curve
+```
+
+### PyTorch — logging scalar metrics with SummaryWriter
+
+```python
+from torch.utils.tensorboard import SummaryWriter
+
+writer = SummaryWriter(tb_log_dir)
+for i, latency in enumerate(timing_ms):
+    writer.add_scalar("profiler/latency_ms", latency, i)
+    writer.add_scalar("profiler/throughput_samples_per_sec", batch_size * 1000.0 / latency, i)
+
+# Log per-op CPU time
+for ev in prof.key_averages():
+    writer.add_scalar(f"profiler/ops/{ev.key}", ev.self_cpu_time_total, 0)
+writer.close()
+```
+
+### TensorFlow — tf.summary scalar events alongside tf.profiler
+
+```python
+import tensorflow as tf
+
+# tf.profiler already writes TensorBoard traces
+tf.profiler.experimental.start(logdir)
+# ... profiled iterations ...
+tf.profiler.experimental.stop()
+
+# Additionally log scalar metrics
+writer = tf.summary.create_file_writer(logdir)
+with writer.as_default():
+    for i, latency in enumerate(timing_ms):
+        tf.summary.scalar("profiler/latency_ms", latency, step=i)
+        tf.summary.scalar("profiler/throughput_samples_per_sec",
+                          batch_size * 1000.0 / latency, step=i)
+writer.flush()
+```
+
+### General Python / NumPy — standalone SummaryWriter
+
+For non-framework code, use `torch.utils.tensorboard.SummaryWriter` or `tensorboardX`:
+
+```python
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:
+    from tensorboardX import SummaryWriter
+
+writer = SummaryWriter(tb_log_dir)
+for i, latency in enumerate(timing_ms):
+    writer.add_scalar("profiler/latency_ms", latency, i)
+for op_name, avg_ms in per_op_timings.items():
+    writer.add_scalar(f"profiler/ops/{op_name}", avg_ms, 0)
+writer.add_scalar("profiler/memory_peak_mb", peak_memory_mb, 0)
+writer.close()
+```
+
+---
+
+## Bottleneck Analyzer
+
+After generating profiling data, always analyze it to identify concrete bottlenecks and provide actionable recommendations. The analysis should cover three key dimensions:
+
+### Analysis Structure
+
+```python
+def analyze_bottlenecks(profiling_data, timing, batch_size, device_info):
+    """
+    Analyze profiling results and return structured bottleneck report.
+
+    The report must cover:
+    1. Latency Bottlenecks — which ops dominate wall-clock time
+    2. Memory Bottlenecks — peak usage, largest allocations, fragmentation
+    3. Throughput Analysis — current vs achievable, utilization efficiency
+    4. Recommendations — specific, actionable optimization suggestions
+    """
+    # ... see examples in examples/*.py for full implementations
+```
+
+### Latency Analysis Pattern
+
+```python
+# For framework profilers (PyTorch, TF) — parse op-level data
+key_avgs = prof.key_averages()
+sorted_by_cpu = sorted(key_avgs, key=lambda e: -e.self_cpu_time_total)
+total_cpu_us = sum(e.self_cpu_time_total for e in key_avgs)
+
+for ev in sorted_by_cpu[:10]:
+    pct = ev.self_cpu_time_total / total_cpu_us * 100
+    # Flag if single op > 50% — it's the dominant bottleneck
+    # Flag if top-3 ops > 80% — tight bottleneck cluster
+
+# For general Python — compare per-op timing to e2e
+overhead = e2e_ms - sum(op_times)
+# If overhead > 10% of e2e, flag Python interpreter overhead
+```
+
+### Memory Analysis Pattern
+
+```python
+# PyTorch GPU memory
+if device.type == "cuda":
+    peak_alloc = torch.cuda.max_memory_allocated()
+    peak_reserved = torch.cuda.max_memory_reserved()
+    fragmentation = (peak_reserved - peak_alloc) / peak_reserved
+    # Flag if fragmentation > 20%
+
+# PyTorch op-level memory
+sorted_by_mem = sorted(key_avgs, key=lambda e: -abs(e.self_cpu_memory_usage or 0))
+
+# General Python — tracemalloc
+tracemalloc.start()
+fn(*args)
+snapshot = tracemalloc.take_snapshot()
+top_stats = snapshot.statistics("lineno")
+# Compute theoretical memory from tensor shapes and compare to actual
+```
+
+### Throughput Analysis Pattern
+
+```python
+import statistics
+avg_ms = statistics.mean(timing)
+std_ms = statistics.stdev(timing)
+throughput = batch_size * 1000.0 / avg_ms
+cov = std_ms / avg_ms  # Coefficient of variation
+
+# Flag if CoV > 10% — unstable timing
+# Estimate FLOPS and compute GFLOPS/s for utilization assessment
+# Compare to theoretical hardware peak for GPU utilization %
+```
+
+### Recommendation Templates
+
+Common recommendations based on bottleneck type:
+
+| Bottleneck | Recommendation |
+|------------|---------------|
+| Single op > 50% CPU time | Focus optimization on that specific op |
+| Convolution-bound on CPU | Move to GPU or use `torch.compile()` |
+| LSTM/RNN layers | Replace with Conv1D or Transformer attention |
+| High memory fragmentation | Use memory pool, reduce allocation churn |
+| High latency variance | Pin CPU cores, increase batch size |
+| CPU-only execution | Add `.cuda()` for 10-50x speedup |
+| float64 arrays (NumPy) | Cast to float32 for 2x bandwidth |
+| O(seq^2) attention | Use Flash Attention or sparse attention |
 
 ---
 

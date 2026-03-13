@@ -21,7 +21,9 @@ When given a Python model (PyTorch, TensorFlow/Keras, JAX, ONNX Runtime, or plai
 1. Analyze the model to understand its structure and framework
 2. Choose the appropriate profiling strategy based on the framework and target hardware
 3. Insert profiling instrumentation with minimal changes to the original model logic
-4. Generate a wrapper script that runs the profiled model and produces both trace files and a summary report
+4. Export profiling data to TensorBoard via event logging in the profiler context manager
+5. Analyze the profiling data to identify bottlenecks in latency, memory, and throughput
+6. Generate a wrapper script that runs the profiled model and produces trace files, TensorBoard events, and a bottleneck analysis report
 
 The goal is to make profiling effortless — the user hands you a model, and you hand back something they can run immediately to get performance insights.
 
@@ -97,17 +99,20 @@ Read `references/profiler_patterns.md` for detailed code patterns for each frame
 
 **PyTorch:**
 - Use `torch.profiler.profile()` context manager with `schedule` for warm-up/active/repeat
+- Set `on_trace_ready=torch.profiler.tensorboard_trace_handler(tb_log_dir)` to export TensorBoard events directly from the context manager
+- Call `prof.step()` at the end of each iteration to signal step boundaries to the handler
 - Enable `with_stack=True` for source-level attribution
-- Export via `prof.export_chrome_trace()` for the trace
+- Export via `prof.export_chrome_trace()` for Chrome trace (in addition to TensorBoard)
 - Use `prof.key_averages()` for the summary table
+- Log scalar metrics (latency, throughput, per-op CPU time) via `SummaryWriter`
 
 **TensorFlow/Keras:**
-- Use `tf.profiler.experimental.start()` / `stop()` or the callback-based approach
-- Export to a logdir that TensorBoard can read
+- Use `tf.profiler.experimental.start()` / `stop()` or the callback-based approach — this natively writes TensorBoard events
+- Additionally log scalar metrics (per-iteration latency, throughput) with `tf.summary.create_file_writer()` and `tf.summary.scalar()`
 - Also generate a text summary from the profiler results
 
 **JAX:**
-- Use `jax.profiler.trace()` context manager
+- Use `jax.profiler.trace()` context manager — produces TensorBoard-compatible traces natively
 - For XLA-compiled functions, profile after JIT warm-up
 - Export trace to a directory
 
@@ -115,8 +120,42 @@ Read `references/profiler_patterns.md` for detailed code patterns for each frame
 - Use `cProfile` for function-level profiling
 - Use `tracemalloc` for memory tracking
 - Wrap the computation in timing loops with `time.perf_counter_ns()`
+- Export metrics to TensorBoard via `SummaryWriter` (from `torch.utils.tensorboard` or `tensorboardX`)
 
-## Step 4: Generate the Summary Report
+## Step 4: Analyze Bottlenecks
+
+After collecting profiling data, run a structured bottleneck analysis covering three dimensions. This is where the skill adds the most value — don't just list numbers, interpret them.
+
+### Latency Bottlenecks
+- Parse op-level profiling data (e.g., `prof.key_averages()` for PyTorch, per-op timing for NumPy)
+- Rank operations by self time and identify if a single op dominates (>50%) or if load is distributed
+- Compute Python/interpreter overhead (e2e time minus sum of profiled ops)
+- Flag high latency variance (CoV >10%) as it suggests system interference
+
+### Memory Bottlenecks
+- Report peak memory allocated vs reserved (for GPU: fragmentation = reserved - allocated)
+- Identify top memory-consuming operations
+- Compare actual memory to theoretical minimum (from tensor shapes and dtypes)
+- Flag fragmentation >20% and suggest memory pool or allocation reduction
+
+### Throughput Analysis
+- Calculate samples/sec from avg latency and batch size
+- Estimate FLOPS and compute GFLOPS/s utilization
+- Compare to hardware theoretical peak where possible
+- Flag underutilization and suggest batch size increase or mixed precision
+
+### Recommendations
+Generate specific, actionable recommendations based on the identified bottlenecks. Common patterns:
+- Conv-bound on CPU → move to GPU or use `torch.compile()`
+- LSTM/RNN dominant → replace with Conv1D or Transformer
+- Single op >50% → focus optimization on that specific operation
+- High fragmentation → use memory pool or reduce allocation churn
+- CPU-only → add `.cuda()` for 10-50x speedup
+- float64 NumPy → cast to float32 for 2x bandwidth
+
+See `references/profiler_patterns.md` (Bottleneck Analyzer section) for detailed code patterns.
+
+## Step 5: Generate the Summary Report
 
 The summary report should be a standalone text/markdown file that answers the user's most likely questions at a glance:
 
@@ -146,18 +185,37 @@ The summary report should be a standalone text/markdown file that answers the us
 | ...       | ...         | ...   |
 
 ### Bottleneck Analysis
-[2-3 sentences identifying the main bottlenecks and suggesting what to investigate]
+#### Latency Bottlenecks
+[Table of top ops by time with % contribution]
+[Finding: which op dominates and why]
+
+#### Memory Bottlenecks
+[Peak usage, fragmentation, largest consumers]
+[Finding: what's consuming the most memory]
+
+#### Throughput Analysis
+[Current throughput, GFLOPS/s, utilization]
+[Warning: any variance or underutilization issues]
+
+#### Recommendations
+[Numbered list of specific, actionable optimization suggestions]
+
+### TensorBoard
+- Run `tensorboard --logdir=<tb_log_dir>` to view:
+  - SCALARS tab: per-iteration latency, throughput, per-op timing
+  - PYTORCH_PROFILER / PROFILE tab: op timeline, memory curve
 ```
 
 The bottleneck analysis section is where you add real value — don't just list numbers, interpret them. If 60% of time is in a single matmul, say so. If memory is fragmented, flag it.
 
-## Step 5: Deliver the Output
+## Step 6: Deliver the Output
 
 Produce these files:
 
 1. **`profiled_<model_name>.py`** — The instrumented version of the user's model. Runnable as-is.
-2. **`profile_results/trace.json`** — Will be generated when the script runs (tell the user where to find it).
-3. **`profile_results/summary.md`** — Will be generated when the script runs.
+2. **`profile_results/trace.json`** — Chrome trace, generated when the script runs.
+3. **`profile_results/tb_logs/`** — TensorBoard event files, generated when the script runs.
+4. **`profile_results/summary.md`** — Summary report with bottleneck analysis, generated when the script runs.
 
 Tell the user how to run it:
 ```bash
@@ -165,8 +223,9 @@ python profiled_<model_name>.py
 ```
 
 And where to find the results:
-- Trace: open `profile_results/trace.json` in `chrome://tracing` or [Perfetto UI](https://ui.perfetto.dev/)
-- Summary: read `profile_results/summary.md`
+- **TensorBoard:** `tensorboard --logdir=profile_results/tb_logs` — view SCALARS tab for latency/throughput curves, and PYTORCH_PROFILER/PROFILE tab for op-level timeline
+- **Chrome trace:** open `profile_results/trace.json` in `chrome://tracing` or [Perfetto UI](https://ui.perfetto.dev/)
+- **Summary report:** read `profile_results/summary.md` for the bottleneck analysis with recommendations
 
 If the user wants to profile on specific hardware they don't currently have access to, suggest environment-specific tips (e.g., `CUDA_VISIBLE_DEVICES`, setting XLA flags for TPU, etc.).
 
