@@ -2,7 +2,7 @@
 
 A Claude skill that automatically instruments Python AI/ML models with profiling code for hardware performance analysis.
 
-Hand it any model — PyTorch, TensorFlow/Keras, JAX, ONNX Runtime, or plain NumPy — and it produces a runnable profiling script that generates Chrome traces and summary reports.
+Hand it any model — PyTorch, TensorFlow/Keras, JAX, ONNX Runtime, or plain NumPy — and it produces a runnable profiling script that generates TensorBoard events and summary reports.
 
 ## What It Does
 
@@ -12,7 +12,7 @@ Given your model code, the skill will:
 2. **Choose the right profiler** (`torch.profiler`, `tf.profiler`, `jax.profiler.trace`, `cProfile`, etc.)
 3. **Wrap your model** — original logic stays untouched
 4. **Generate a script** that outputs:
-   - `profile_results/trace.json` — Chrome trace for [Perfetto UI](https://ui.perfetto.dev/)
+   - `profile_results/tb_logs/` — TensorBoard event files (view with `tensorboard --logdir=profile_results/tb_logs`)
    - `profile_results/summary.md` — human-readable report with timing, memory, and bottleneck analysis
 
 ## Installation
@@ -70,7 +70,7 @@ Every profiled script produces:
 
 | File | Description |
 |------|-------------|
-| `profile_results/trace.json` | Chrome trace — open in [Perfetto](https://ui.perfetto.dev/) or `chrome://tracing` |
+| `profile_results/tb_logs/` | TensorBoard event files — view with `tensorboard --logdir=profile_results/tb_logs` |
 | `profile_results/summary.md` | Markdown report: timing stats, top ops, memory, bottleneck analysis |
 | `profile_results/tf_logs/` | *(TensorFlow only)* TensorBoard-compatible logs |
 | `profile_results/cpu_profile.prof` | *(Python/NumPy only)* cProfile stats, loadable with `pstats` or `snakeviz` |

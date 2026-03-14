@@ -89,7 +89,7 @@ from pathlib import Path
 # Capture timing, memory, and op-level data.
 
 # ---- Generate outputs ----
-# 1. Chrome trace JSON (for visual inspection in chrome://tracing or Perfetto)
+# 1. TensorBoard event files (for op timeline, memory curve, scalars)
 # 2. Summary report (text table of top ops, memory peaks, throughput)
 ```
 
@@ -102,7 +102,6 @@ Read `references/profiler_patterns.md` for detailed code patterns for each frame
 - Set `on_trace_ready=torch.profiler.tensorboard_trace_handler(tb_log_dir)` to export TensorBoard events directly from the context manager
 - Call `prof.step()` at the end of each iteration to signal step boundaries to the handler
 - Enable `with_stack=True` for source-level attribution
-- Export via `prof.export_chrome_trace()` for Chrome trace (in addition to TensorBoard)
 - Use `prof.key_averages()` for the summary table
 - Log scalar metrics (latency, throughput, per-op CPU time) via `SummaryWriter`
 
@@ -213,9 +212,8 @@ The bottleneck analysis section is where you add real value — don't just list 
 Produce these files:
 
 1. **`profiled_<model_name>.py`** — The instrumented version of the user's model. Runnable as-is.
-2. **`profile_results/trace.json`** — Chrome trace, generated when the script runs.
-3. **`profile_results/tb_logs/`** — TensorBoard event files, generated when the script runs.
-4. **`profile_results/summary.md`** — Summary report with bottleneck analysis, generated when the script runs.
+2. **`profile_results/tb_logs/`** — TensorBoard event files, generated when the script runs.
+3. **`profile_results/summary.md`** — Summary report with bottleneck analysis, generated when the script runs.
 
 Tell the user how to run it:
 ```bash
@@ -224,7 +222,6 @@ python profiled_<model_name>.py
 
 And where to find the results:
 - **TensorBoard:** `tensorboard --logdir=profile_results/tb_logs` — view SCALARS tab for latency/throughput curves, and PYTORCH_PROFILER/PROFILE tab for op-level timeline
-- **Chrome trace:** open `profile_results/trace.json` in `chrome://tracing` or [Perfetto UI](https://ui.perfetto.dev/)
 - **Summary report:** read `profile_results/summary.md` for the bottleneck analysis with recommendations
 
 If the user wants to profile on specific hardware they don't currently have access to, suggest environment-specific tips (e.g., `CUDA_VISIBLE_DEVICES`, setting XLA flags for TPU, etc.).

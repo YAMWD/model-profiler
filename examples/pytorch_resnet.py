@@ -206,9 +206,6 @@ if __name__ == "__main__":
                 timing.append((time.perf_counter_ns() - t0) / 1e6)
                 prof.step()
 
-    # Also export Chrome trace for Perfetto
-    prof.export_chrome_trace(str(OUTPUT_DIR / "trace.json"))
-
     # Log scalar metrics to TensorBoard
     try:
         from torch.utils.tensorboard import SummaryWriter
@@ -262,14 +259,11 @@ if __name__ == "__main__":
 - Run `tensorboard --logdir={TB_LOG_DIR}` to view:
   - **SCALARS** tab: per-iteration latency, throughput, per-op CPU time
   - **PYTORCH_PROFILER** tab: op-level timeline, GPU kernel view, memory curve
-- Also: open `trace.json` in https://ui.perfetto.dev/ for Chrome trace timeline
-
 ## Next Steps
 - For GPU profiling add `.cuda()` and re-run
 - Use `nsys profile python examples/pytorch_resnet.py` for kernel-level detail
 """
     (OUTPUT_DIR / "summary.md").write_text(report)
-    print(f"\nTrace saved to {OUTPUT_DIR / 'trace.json'}")
     print(f"Summary saved to {OUTPUT_DIR / 'summary.md'}")
     print(f"TensorBoard: tensorboard --logdir={TB_LOG_DIR}")
     print(f"\nAvg inference: {avg_ms:.2f} ms ({BATCH_SIZE * 1000.0 / avg_ms:.1f} samples/sec)")

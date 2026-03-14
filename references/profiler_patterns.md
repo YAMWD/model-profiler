@@ -64,9 +64,6 @@ def profile_pytorch_model(model, input_tensor, num_warmup=3, num_active=5, outpu
                 timing.append((time.perf_counter_ns() - t0) / 1e6)
                 prof.step()
 
-    # Also export Chrome trace
-    prof.export_chrome_trace(f"{output_dir}/trace.json")
-
     # Log scalar metrics to TensorBoard
     try:
         from torch.utils.tensorboard import SummaryWriter
@@ -144,7 +141,6 @@ def profile_pytorch_training(model, dataloader, optimizer, criterion, num_warmup
                 torch.cuda.synchronize()
             prof.step()
 
-    prof.export_chrome_trace(f"{output_dir}/trace.json")
     summary = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=20)
 
     return prof, summary
